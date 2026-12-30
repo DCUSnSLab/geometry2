@@ -42,6 +42,24 @@ from tf2_msgs.msg import TFMessage
 from threading import Thread
 
 
+def _create_listener_node(node: Node, suffix: int) -> Node:
+    """
+    Create a node for the subscriptions of a listener that spins in its own thread.
+
+    A node can only be in one executor, so subscriptions on the caller's node would stop
+    being served as soon as the caller spins that node itself.
+    """
+    # Unique name, also given in cli_args to override any __node passed on the command line.
+    name = f'transform_listener_impl_{suffix:010x}'
+    return Node(name,
+                context=node.context,
+                namespace=node.get_namespace(),
+                cli_args=['--ros-args', '-r', '__node:=' + name],
+                enable_rosout=False,
+                start_parameter_services=False,
+                parameter_overrides=[Parameter('use_sim_time', value=False)])
+
+
 class TransformListener:
     """
     :class:`TransformListener` is a convenient way to listen for coordinate frame transformation info.
@@ -62,7 +80,9 @@ class TransformListener:
 
         :param buffer: The buffer to propagate changes to when tf info updates.
         :param node: The ROS2 node. Pass None to automatically create one.
-        :param spin_thread: Whether to create a dedidcated thread to spin this node.
+        :param spin_thread: Whether to create a dedicated thread to receive transforms. The
+            subscriptions are then made on an internal node, and the thread also spins the given
+            node until it is added to another executor.
         :param qos: A QoSProfile or a history depth to apply to subscribers.
         :param static_qos: A QoSProfile or a history depth to apply to tf_static subscribers.
         """
@@ -79,7 +99,8 @@ class TransformListener:
                 history=HistoryPolicy.KEEP_LAST,
                 )
         self.buffer = buffer
-        if node is None:
+        owns_node = node is None
+        if owns_node:
             # Sim time is definitely not needed in TF listener node
             params = [Parameter('use_sim_time', value=False)]
             # create a unique name for the node
@@ -95,21 +116,33 @@ class TransformListener:
         # Default callback group is mutually exclusive, which would prevent waiting for transforms
         # from another callback in the same group.
         self.group = ReentrantCallbackGroup()
-        self.tf_sub = node.create_subscription(
-            TFMessage, '/tf', self.callback, qos, callback_group=self.group)
-        self.tf_static_sub = node.create_subscription(
-            TFMessage, '/tf_static', self.static_callback, static_qos, callback_group=self.group)
+        self._sub_node = node
+        tf_topic = '/tf'
+        tf_static_topic = '/tf_static'
+        if spin_thread and not owns_node:
+            self._sub_node = _create_listener_node(node, id(self))
+            # Resolve with the caller's node, so that its remappings apply.
+            tf_topic = node.resolve_topic_name(tf_topic)
+            tf_static_topic = node.resolve_topic_name(tf_static_topic)
+        self.tf_sub = self._sub_node.create_subscription(
+            TFMessage, tf_topic, self.callback, qos, callback_group=self.group)
+        self.tf_static_sub = self._sub_node.create_subscription(
+            TFMessage, tf_static_topic, self.static_callback, static_qos,
+            callback_group=self.group)
 
         if spin_thread:
-            self.executor = SingleThreadedExecutor()
+            self.executor = SingleThreadedExecutor(context=self.node.context)
 
             def run_func():
-                self.executor.add_node(self.node)
+                self.executor.add_node(self._sub_node)
+                if self._sub_node is not self.node:
+                    self.executor.add_node(self.node)
                 try:
                     self.executor.spin()
                 except ExternalShutdownException:
                     pass
                 self.executor.remove_node(self.node)
+                self.executor.remove_node(self._sub_node)
 
             self.dedicated_listener_thread = Thread(target=run_func)
             self.dedicated_listener_thread.start()
@@ -124,8 +157,8 @@ class TransformListener:
     def unregister(self) -> None:
         """Unregisters all tf subscribers."""
         if hasattr(self, 'tf_sub'):
-            self.node.destroy_subscription(self.tf_sub)
-        self.node.destroy_subscription(self.tf_static_sub)
+            self._sub_node.destroy_subscription(self.tf_sub)
+        self._sub_node.destroy_subscription(self.tf_static_sub)
 
     def callback(self, data: TFMessage) -> None:
         who = 'default_authority'
